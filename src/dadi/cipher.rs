@@ -189,7 +189,7 @@ pub fn item_from_cipher(cipher: &Value) -> ApiResult<Value> {
                 "uris": login_uris(data),
                 "hasPassword": text(get("password")).is_some(),
                 "hasTotp": text(get("totp")).is_some(),
-                "passkeys": fido2_list(cipher).iter().map(passkey_info).collect::<Vec<_>>(),
+                "passkeys": fido2_list(cipher).iter().map(passkey_info).collect::<ApiResult<Vec<_>>>()?,
             });
         }
         ItemType::SshKey => {
@@ -750,13 +750,16 @@ fn fido2_list(cipher: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// A passkey as listed, without key material.
-fn passkey_info(raw: &Value) -> Value {
-    json!({
+/// A passkey as listed, without key material. `credentialId` is a public identifier, encoded
+/// (standard base64) exactly as `/passkey` serves it, so a client never needs that route, which
+/// records a use, just to learn it.
+fn passkey_info(raw: &Value) -> ApiResult<Value> {
+    Ok(json!({
+        "credentialId": BASE64.encode(&decode_credential_id(&raw["credentialId"])?),
         "rpId": raw["rpId"].as_str().unwrap_or_default(),
         "userName": text_json(&raw["userName"]),
         "creationDate": iso_millis(&raw["creationDate"]),
-    })
+    }))
 }
 
 fn required_string(value: &Value, message: &str) -> ApiResult<String> {
@@ -975,9 +978,10 @@ mod tests {
         );
         assert_eq!(passkey["signCount"], 7);
         assert_eq!(passkey["resident"], true);
-        assert_eq!(
-            item_from_cipher(&cipher).unwrap()["login"]["passkeys"][0]["creationDate"],
-            "2026-01-01T00:00:00.000Z"
-        );
+        let listed = &item_from_cipher(&cipher).unwrap()["login"]["passkeys"][0];
+        assert_eq!(listed["creationDate"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(listed["credentialId"], passkey["credentialId"]);
+        assert_eq!(listed["rpId"], "github.com");
+        assert!(listed.get("keyValue").is_none() && listed.get("privateKey").is_none());
     }
 }

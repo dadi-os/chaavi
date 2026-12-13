@@ -112,7 +112,7 @@ HTTP errors: `{ "error": { "type": "<code>", "message": "..." } }`.
 
 ## Routes
 
-Items are type-aware: every item has `id`, `name`, `type` (`login` \| `note` \| `card` \| `identity` \| `sshKey` \| `bankAccount` \| `driversLicense` \| `passport`), `folderId`, `favorite`, `hasNotes`, `fields`, `revisionDate`, `lastUsed`, and one object for its type (named like the type) holding its non-secret fields and `has…` flags for its secrets. Custom fields are `text` (value), `hidden` (`hasValue` only), `boolean` (value) or `linked` (`linkedTo`, a property of that item type). List and detail never carry a secret value; the reveal routes decrypt one on demand.
+Items are type-aware: every item has `id`, `name`, `type` (`login` \| `note` \| `card` \| `identity` \| `sshKey` \| `bankAccount` \| `driversLicense` \| `passport`), `folderId`, `favorite`, `hasNotes`, `fields`, `revisionDate`, `lastUsed`, and one object for its type (named like the type) holding its non-secret fields and `has…` flags for its secrets. Custom fields are `text` (value), `hidden` (`hasValue` only), `boolean` (value) or `linked` (`linkedTo`, a property of that item type). A login's `passkeys` entries are `{ credentialId, rpId, userName, creationDate }` (`credentialId` is the public identifier as standard base64, equal to the one `/passkey` serves). List and detail never carry a secret value; the reveal routes decrypt one on demand.
 
 | Method | Path | Notes |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ Items are type-aware: every item has `id`, `name`, `type` (`login` \| `note` \| 
 | `POST` | `/v1/items/:id/totp` | `{ "code", "period", "remaining" }` from the login's key (base32 or `otpauth://totp`). |
 | `POST` | `/v1/items/:id/login` | `{ "username", "password" }` for a login fill; `username` is null when the login has none. |
 | `POST` | `/v1/items/:id/card` | `{ "cardholderName", "brand", "number", "expMonth", "expYear", "code" }` for a card fill. |
-| `POST` | `/v1/items/:id/passkey` | CDP-ready passkey (`credentialId`, `rpId`, `privateKey`, `userHandle`, `signCount`, `resident`). |
+| `POST` | `/v1/items/:id/passkey` | CDP-ready passkey (a use is recorded; to learn only the `credentialId`, read `login.passkeys[].credentialId` from the item instead) (`credentialId`, `rpId`, `privateKey`, `userHandle`, `signCount`, `resident`). |
 | `GET` | `/v1/folders` | `{ "folders": [{ "id", "name" }] }`. |
 | `POST` | `/v1/folders` | `{ "name" }` → folder (`201`). |
 | `PATCH` | `/v1/folders/:id` | `{ "name" }` → folder. |
