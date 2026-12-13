@@ -10,7 +10,7 @@ Chaavi serves every Bitwarden item type (login with websites, TOTP and passkeys;
 
 ## Layout
 
-This repo is `dani-garcia/vaultwarden` at a release tag plus dadi commits. dadi's code lives in `src/dadi/`; upstream files change only where they must (about 15 lines in `src/main.rs` and one re-export in `src/api/core/mod.rs`). There are no dadi database migrations, so the database is plain Vaultwarden's and the upstream image can always read it back.
+This repo is `dani-garcia/vaultwarden` at a release tag plus dadi commits. dadi's code lives in `src/dadi/`; upstream files change only where they must (about 15 lines in `src/main.rs` and one re-export in `src/api/core/mod.rs`). dadi adds one table, `dadi_item_usage` (last use per item, migrations for sqlite, mysql and postgresql). Upstream ignores it and its foreign key drops a row with its cipher, so the upstream image can still read the database back.
 
 ```
 src/dadi/
@@ -20,6 +20,7 @@ src/dadi/
   codec.rs      stored cipher <-> plaintext cipher JSON (item keys, URI checksums, password history)
   cipher.rs     plaintext cipher <-> /v1 items, reveals, secrets, passkeys
   schemas.rs    strict request validation (unknown keys are a 422)
+  usage.rs      lastUsed: recording a use (X-Dadi-Actor), the `used` event, attaching it to items
   totp.rs, ssh.rs, password.rs, error.rs, log.rs
   testdata/     crypto vectors computed independently with Node
 dadi-tests/     interop suite: the official Bitwarden CLI is the oracle for what /v1 reads and writes
@@ -111,14 +112,15 @@ HTTP errors: `{ "error": { "type": "<code>", "message": "..." } }`.
 
 ## Routes
 
-Items are type-aware: every item has `id`, `name`, `type` (`login` \| `note` \| `card` \| `identity` \| `sshKey` \| `bankAccount` \| `driversLicense` \| `passport`), `folderId`, `favorite`, `hasNotes`, `fields`, `revisionDate`, and one object for its type (named like the type) holding its non-secret fields and `has…` flags for its secrets. Custom fields are `text` (value), `hidden` (`hasValue` only), `boolean` (value) or `linked` (`linkedTo`, a property of that item type). List and detail never carry a secret value; the reveal routes decrypt one on demand.
+Items are type-aware: every item has `id`, `name`, `type` (`login` \| `note` \| `card` \| `identity` \| `sshKey` \| `bankAccount` \| `driversLicense` \| `passport`), `folderId`, `favorite`, `hasNotes`, `fields`, `revisionDate`, `lastUsed`, and one object for its type (named like the type) holding its non-secret fields and `has…` flags for its secrets. Custom fields are `text` (value), `hidden` (`hasValue` only), `boolean` (value) or `linked` (`linkedTo`, a property of that item type). List and detail never carry a secret value; the reveal routes decrypt one on demand.
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `/health` | `{ "status": "ok", "vault": "ready" \| "unconfigured" }`. Ready means a password and an account to unlock; it does not derive the key. |
-| `GET` | `/v1/items` | Every live item, sorted by name. Query: `q` (name, username, websites, card brand/holder, identity name/email, text fields), `uri`, `type`, `folder` (a folder name, case-insensitive; it takes the folders nested under it too, since a slash in a name nests: `Dev` takes `Dev/api`; an unknown folder is a 404). |
+| `GET` | `/v1/items` | Every live item, sorted by name. Query: `q` (name, username, websites, card brand/holder, identity name/email, text fields), `uri`, `type`, `folder` (a folder name, case-insensitive; it takes the folders nested under it too, since a slash in a name nests: `Dev` takes `Dev/api`; an unknown folder is a 404), `sort=lastUsed` (most recently used first, never-used last, name order within ties; default is by name). Each item carries `lastUsed`: `null` or `{ "at", "by", "how" }`. |
 | `GET` | `/v1/items/:id` | One item. |
-| `GET` | `/v1/events` | SSE; emits `{ "type": "changed", "at" }` whenever the account's items or folders change, from `/v1` or from any Bitwarden client (the account's revision date is checked once a second). No replay. |
+| `POST` | `/v1/items/:id/used` | `{ "how": "autofill" \| "copy" }` for a use that happened on a client without a reveal call (Khisso AutoFill) → the item's `lastUsed`. `404` for an unknown or trashed item. |
+| `GET` | `/v1/events` | SSE; emits `{ "type": "changed", "at" }` whenever the account's items or folders change, from `/v1` or from any Bitwarden client (the account's revision date is checked once a second). Also `{ "type": "used", "id", "at" }` the moment a use is recorded (uses never raise `changed`). No replay. |
 | `POST` | `/v1/items` | Create any type (`201`). Body: `type`, `name`, optional `folderId`, `favorite`, `notes`, `fields`, and the type object. A login without `password` gets a generated one (`length` 12–64, default 20; `special`, default true); an SSH key without key material gets a new Ed25519 key (else give `privateKey`, `publicKey`, `keyFingerprint` together). |
 | `PATCH` | `/v1/items/:id` | Change only the given keys; `""` clears an optional value; `fields` replaces the list, and a hidden field without `value` keeps its stored value; the type object must match. `{ "folderId" }` moves the item (`null` = no folder); `{ "favorite" }` stars it. A changed login password or hidden field goes to the item's password history. |
 | `DELETE` | `/v1/items/:id` | Move any type to the trash (`204`); Bitwarden clients can restore it. |
@@ -136,3 +138,5 @@ Items are type-aware: every item has `id`, `name`, `type` (`login` \| `note` \| 
 | `POST` | `/v1/generate` | `{ "length"?, "special"? }` → `{ "password" }`, not stored. |
 
 Unknown query and body fields are a 422. Writes go through the same code path as the web vault's, so Bitwarden clients see them at once over the notification websocket. Items that belong to an organization are not read (the vault has none).
+
+**Last use.** Reveal, totp, login, card, passkey and secret reveal each record `lastUsed` (`how`: `reveal`, `totp`, `login`, `card`, `passkey`, `secret`); listing and `GET` never do. `by` is the optional `X-Dadi-Actor` header (at most 100 printable characters, for example `browser-helper:<agent>`, `terminal-helper:<agent>`, `thaali`, `khisso`), `null` when absent; a malformed header is a 422. The row is last-writer-wins in `dadi_item_usage`, off the cipher: a use changes no revision date and pushes no Bitwarden sync. A failed write fails the call (`vault_unreachable`) rather than serving a secret unrecorded.

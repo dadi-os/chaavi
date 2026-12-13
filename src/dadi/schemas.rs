@@ -327,6 +327,8 @@ pub struct ItemFilter {
     pub r#type: Option<ItemType>,
     /// A folder name; takes the items in that folder and in every folder nested under it.
     pub folder: Option<String>,
+    /// `sort=lastUsed`: most recently used first, never-used last, then by name.
+    pub sort_last_used: bool,
 }
 
 /// One JSON object under validation, with its path for messages.
@@ -506,6 +508,7 @@ pub fn items_query(query: Option<&str>) -> ApiResult<ItemFilter> {
         uri: None,
         r#type: None,
         folder: None,
+        sort_last_used: false,
     };
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         let value = value.into_owned();
@@ -520,6 +523,8 @@ pub fn items_query(query: Option<&str>) -> ApiResult<ItemFilter> {
                 }
                 filter.folder = Some(name.to_owned());
             }
+            "sort" if value == "lastUsed" => filter.sort_last_used = true,
+            "sort" => return Err(bad("sort", "Invalid enum value. Expected 'lastUsed'")),
             "type" => {
                 let names: Vec<&str> = ItemType::ALL.iter().map(|t| t.name()).collect();
                 filter.r#type = Some(
@@ -749,6 +754,29 @@ pub fn reveal(value: &Value) -> ApiResult<RevealRequest> {
     Ok(RevealRequest::Field(field))
 }
 
+/// How a use was recorded: the endpoint kinds the server records itself, then the two a client
+/// reports through `POST /v1/items/:id/used`.
+pub const USED_HOW: &[&str] = &["reveal", "totp", "login", "card", "passkey", "secret", "autofill", "copy"];
+const CLIENT_USED_HOW: &[&str] = &["autofill", "copy"];
+
+/// `POST /v1/items/:id/used`: `{ "how": "autofill" | "copy" }`.
+pub fn used(value: &Value) -> ApiResult<String> {
+    let obj = object(value, "")?;
+    obj.allow(&["how"])?;
+    obj.one_of("how", CLIENT_USED_HOW)?.ok_or_else(|| bad("how", "Required"))
+}
+
+/// The `X-Dadi-Actor` header: absent or blank is no actor; otherwise a short printable string.
+pub fn actor(header: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(raw) = header.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    if js_len(raw) > 100 || raw.chars().any(char::is_control) {
+        return Err(bad("X-Dadi-Actor", "must be at most 100 printable characters"));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
 /// Folder create and rename: the name is trimmed.
 pub fn folder(value: &Value) -> ApiResult<String> {
     let obj = object(value, "")?;
@@ -832,6 +860,22 @@ mod tests {
         assert!(items_query(Some("q=")).is_err());
         assert_eq!(items_query(Some("folder=%20Dev%20")).unwrap().folder.as_deref(), Some("Dev"));
         assert!(items_query(Some("folder=%20")).is_err());
+        assert!(items_query(Some("sort=lastUsed&type=login")).unwrap().sort_last_used);
+        assert!(!items_query(None).unwrap().sort_last_used);
+        assert!(items_query(Some("sort=name")).is_err());
+    }
+
+    #[test]
+    fn used_and_actor_shapes() {
+        assert_eq!(used(&json!({"how": "autofill"})).unwrap(), "autofill");
+        assert!(used(&json!({"how": "reveal"})).is_err());
+        assert!(used(&json!({})).is_err());
+        assert!(used(&json!({"how": "copy", "x": 1})).is_err());
+        assert_eq!(actor(None).unwrap(), None);
+        assert_eq!(actor(Some("  ")).unwrap(), None);
+        assert_eq!(actor(Some(" browser-helper:agent1 ")).unwrap().as_deref(), Some("browser-helper:agent1"));
+        assert!(actor(Some(&"a".repeat(101))).is_err());
+        assert!(actor(Some("a\tb")).is_err());
     }
 
     #[test]

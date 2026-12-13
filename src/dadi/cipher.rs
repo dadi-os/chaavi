@@ -176,6 +176,7 @@ pub fn item_from_cipher(cipher: &Value) -> ApiResult<Value> {
         "fields": fields,
         "revisionDate": iso_millis(&cipher["revisionDate"]),
         "type": item_type.name(),
+        "lastUsed": null,
     });
     match item_type {
         ItemType::Note => {}
@@ -230,7 +231,7 @@ pub fn filter_items(items: Vec<Value>, filter: &ItemFilter, folders: &[(String, 
             filter.folder.as_deref().unwrap_or_default()
         )));
     }
-    Ok(items
+    let mut kept: Vec<Value> = items
         .into_iter()
         .filter(|item| {
             if let Some(scope) = &scope {
@@ -263,7 +264,17 @@ pub fn filter_items(items: Vec<Value>, filter: &ItemFilter, folders: &[(String, 
             }
             true
         })
-        .collect())
+        .collect();
+    if filter.sort_last_used {
+        // Stable: items keep their name order within equal times; never-used (None) sorts last.
+        kept.sort_by(|a, b| last_used_at(b).cmp(&last_used_at(a)));
+    }
+    Ok(kept)
+}
+
+/// The item's `lastUsed.at`; RFC3339 UTC with milliseconds, so it orders as text.
+fn last_used_at(item: &Value) -> Option<&str> {
+    item["lastUsed"]["at"].as_str()
 }
 
 /// True when the folder name `path` is `scope` or is nested under it (`dev/api` under `dev`).
@@ -848,6 +859,28 @@ mod tests {
     }
 
     #[test]
+    fn sort_last_used_puts_recent_first_and_never_used_last() {
+        let item = |name: &str, used: Option<&str>| json!({ "name": name, "type": "login", "lastUsed": used.map(|at| json!({ "at": at, "by": null, "how": "login" })) });
+        let items = vec![
+            item("a", None),
+            item("b", Some("2026-12-01T10:00:00.000Z")),
+            item("c", Some("2026-12-02T10:00:00.000Z")),
+            item("d", None),
+        ];
+        let filter = ItemFilter {
+            q: None,
+            uri: None,
+            r#type: None,
+            folder: None,
+            sort_last_used: true,
+        };
+        let sorted = filter_items(items, &filter, &[]).unwrap();
+        let names: Vec<_> = sorted.iter().map(|i| i["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["c", "b", "a", "d"]);
+        assert_eq!(item_from_cipher(&login()).unwrap()["lastUsed"], Value::Null);
+    }
+
+    #[test]
     fn filters_match_like_the_adapter() {
         let items = vec![item_from_cipher(&login()).unwrap()];
         let filter = |q: Option<&str>, uri: Option<&str>, folder: Option<&str>| ItemFilter {
@@ -855,6 +888,7 @@ mod tests {
             uri: uri.map(str::to_owned),
             r#type: None,
             folder: folder.map(str::to_owned),
+            sort_last_used: false,
         };
         let folders = vec![("f1".to_owned(), "Dev".to_owned()), ("f2".to_owned(), "Dev/api".to_owned())];
         let count = |filter: ItemFilter| filter_items(items.clone(), &filter, &folders).map(|found| found.len());

@@ -12,7 +12,7 @@ use serde_json::json;
 use super::log::{RequestMeta, emit};
 
 /// A failure with an HTTP status and a stable error `type`. Messages never carry a secret.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChaaviError {
     pub status: u16,
     pub kind: &'static str,

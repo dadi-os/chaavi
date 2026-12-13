@@ -16,6 +16,7 @@ mod schemas;
 mod ssh;
 mod totp;
 mod unlock;
+mod usage;
 
 use std::sync::LazyLock;
 
@@ -31,6 +32,7 @@ use rocket::{
     serde::json::Json,
     tokio::{
         select,
+        sync::broadcast,
         time::{Duration, Interval, interval},
     },
 };
@@ -45,12 +47,13 @@ use crate::{
     },
     db::{
         DbConn, DbPool,
-        models::{Cipher, CipherId, Folder, FolderId},
+        models::{Cipher, CipherId, Folder, FolderId, ItemUsage},
     },
 };
 use error::{ApiResult, ChaaviError};
 use schemas::ItemType;
 use unlock::Session;
+use usage::{Caller, UsedEvent};
 
 pub fn routes() -> Vec<Route> {
     routes![
@@ -66,6 +69,7 @@ pub fn routes() -> Vec<Route> {
         item_login,
         item_card,
         item_passkey,
+        item_used,
         list_folders,
         create_folder,
         rename_folder,
@@ -155,7 +159,9 @@ async fn write_cipher(
     };
     update_cipher_from_data(&mut cipher, data, &session.headers, None, conn, nt, update_type).await?;
     let raw = cipher.to_json(&session.headers.host, &user.uuid, None, CipherSyncType::User, conn).await?;
-    cipher::item_from_cipher(&codec::open_cipher(raw, &session.key)?)
+    let mut item = cipher::item_from_cipher(&codec::open_cipher(raw, &session.key)?)?;
+    usage::attach(&mut item, ItemUsage::find_by_cipher(&cipher.uuid, conn).await?);
+    Ok(item)
 }
 
 /// `ready` when the agent has a password and a vault account to unlock; the vault itself is
@@ -174,15 +180,18 @@ async fn health(conn: DbConn) -> Json<Value> {
 async fn list_items(origin: &Origin<'_>, conn: DbConn) -> ApiResult<Json<Value>> {
     let filter = schemas::items_query(origin.query().map(|q| q.as_str()))?;
     let session = unlock::open(&conn).await?;
-    let items =
+    let mut items =
         opened_ciphers(&session, &conn).await?.iter().map(cipher::item_from_cipher).collect::<ApiResult<Vec<_>>>()?;
+    usage::attach_all(&mut items, ItemUsage::find_all(&conn).await?);
     let folders = decrypted_folders(&session, &conn).await?;
     Ok(Json(json!({ "items": cipher::filter_items(items, &filter, &folders)? })))
 }
 
 /// Server-Sent Events: `{ "type": "changed", "at" }` whenever the account's items or folders
 /// change, whether through `/v1` or a Bitwarden client. Every write bumps the account's revision
-/// date, which a once-a-second check of that one row watches. No replay.
+/// date, which a once-a-second check of that one row watches. `{ "type": "used", "id", "at" }`
+/// follows each recorded use of an item at once; uses never bump the revision date, so they
+/// never raise `changed`. No replay.
 // Rocket's EventStream! expands to a tail expression whose drop order differs in edition 2024;
 // nothing in the stream depends on that order.
 #[allow(tail_expr_drop_order)]
@@ -193,9 +202,16 @@ fn events(pool: &State<DbPool>, mut end: Shutdown) -> EventStream![Event + '_] {
         let mut tick = interval(Duration::from_secs(1));
         let mut since_ping = 0u32;
         let mut seen = account_revision(pool).await;
+        let mut used = usage::subscribe();
         loop {
-            if !next_tick(&mut tick, &mut end).await {
-                break;
+            match next_wake(&mut tick, &mut used, &mut end).await {
+                Wake::Stop => break,
+                Wake::Used(UsedEvent { id, at }) => {
+                    since_ping = 0;
+                    yield Event::json(&json!({ "type": "used", "id": id, "at": at }));
+                    continue;
+                }
+                Wake::Tick => {}
             }
             since_ping += 1;
             let now = account_revision(pool).await;
@@ -213,13 +229,20 @@ fn events(pool: &State<DbPool>, mut end: Shutdown) -> EventStream![Event + '_] {
 
 const PING_EVERY_SECONDS: u32 = 20;
 
-/// Wait for the next tick; false when the server is shutting down.
-async fn next_tick(tick: &mut Interval, end: &mut Shutdown) -> bool {
-    let alive = select! {
-        _instant = tick.tick() => true,
-        () = end => false,
-    };
-    alive
+enum Wake {
+    Tick,
+    Used(UsedEvent),
+    Stop,
+}
+
+/// Wait for the next tick or recorded use; `Stop` when the server is shutting down. A lagging
+/// receiver (more than 256 unread uses) drops the missed ones and carries on.
+async fn next_wake(tick: &mut Interval, used: &mut broadcast::Receiver<UsedEvent>, end: &mut Shutdown) -> Wake {
+    select! {
+        _instant = tick.tick() => Wake::Tick,
+        event = used.recv() => event.map_or(Wake::Tick, Wake::Used),
+        () = end => Wake::Stop,
+    }
 }
 
 /// The account's revision date, which every item and folder write bumps; None when the vault
@@ -255,8 +278,10 @@ async fn create_item(data: Data<'_>, conn: DbConn, nt: Notify<'_>) -> ApiResult<
 #[get("/v1/items/<id>")]
 async fn get_item(id: &str, conn: DbConn) -> ApiResult<Json<Value>> {
     let session = unlock::open(&conn).await?;
-    let (_, opened) = opened_cipher(id, &session, &conn).await?;
-    Ok(Json(cipher::item_from_cipher(&opened)?))
+    let (row, opened) = opened_cipher(id, &session, &conn).await?;
+    let mut item = cipher::item_from_cipher(&opened)?;
+    usage::attach(&mut item, ItemUsage::find_by_cipher(&row.uuid, &conn).await?);
+    Ok(Json(item))
 }
 
 #[patch("/v1/items/<id>", data = "<data>")]
@@ -288,41 +313,62 @@ async fn delete_item(id: &str, conn: DbConn, nt: Notify<'_>) -> ApiResult<Status
 }
 
 #[post("/v1/items/<id>/reveal", data = "<data>")]
-async fn reveal(id: &str, data: Data<'_>, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn reveal(id: &str, data: Data<'_>, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
     let id = schemas::item_id(id)?;
     let request = schemas::reveal(&read_body(data).await?)?;
     let session = unlock::open(&conn).await?;
-    let (_, opened) = opened_cipher(&id, &session, &conn).await?;
-    Ok(Json(cipher::reveal_from_cipher(&opened, &request)?))
+    let (row, opened) = opened_cipher(&id, &session, &conn).await?;
+    let value = cipher::reveal_from_cipher(&opened, &request)?;
+    caller.record(&row.uuid, "reveal", &conn).await?;
+    Ok(Json(value))
 }
 
 #[post("/v1/items/<id>/totp")]
-async fn item_totp(id: &str, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn item_totp(id: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
     let session = unlock::open(&conn).await?;
-    let (_, opened) = opened_cipher(id, &session, &conn).await?;
+    let (row, opened) = opened_cipher(id, &session, &conn).await?;
     let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default();
-    Ok(Json(cipher::totp_from_cipher(&opened, now_ms)?))
+    let value = cipher::totp_from_cipher(&opened, now_ms)?;
+    caller.record(&row.uuid, "totp", &conn).await?;
+    Ok(Json(value))
 }
 
 #[post("/v1/items/<id>/login")]
-async fn item_login(id: &str, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn item_login(id: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
     let session = unlock::open(&conn).await?;
-    let (_, opened) = opened_cipher(id, &session, &conn).await?;
-    Ok(Json(cipher::login_from_cipher(&opened)?))
+    let (row, opened) = opened_cipher(id, &session, &conn).await?;
+    let value = cipher::login_from_cipher(&opened)?;
+    caller.record(&row.uuid, "login", &conn).await?;
+    Ok(Json(value))
 }
 
 #[post("/v1/items/<id>/card")]
-async fn item_card(id: &str, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn item_card(id: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
     let session = unlock::open(&conn).await?;
-    let (_, opened) = opened_cipher(id, &session, &conn).await?;
-    Ok(Json(cipher::card_from_cipher(&opened)?))
+    let (row, opened) = opened_cipher(id, &session, &conn).await?;
+    let value = cipher::card_from_cipher(&opened)?;
+    caller.record(&row.uuid, "card", &conn).await?;
+    Ok(Json(value))
 }
 
 #[post("/v1/items/<id>/passkey")]
-async fn item_passkey(id: &str, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn item_passkey(id: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
     let session = unlock::open(&conn).await?;
-    let (_, opened) = opened_cipher(id, &session, &conn).await?;
-    Ok(Json(cipher::passkey_from_cipher(&opened)?))
+    let (row, opened) = opened_cipher(id, &session, &conn).await?;
+    let value = cipher::passkey_from_cipher(&opened)?;
+    caller.record(&row.uuid, "passkey", &conn).await?;
+    Ok(Json(value))
+}
+
+/// A use the client performed itself (Khisso AutoFill, a copy) without a reveal endpoint:
+/// `{ "how": "autofill" | "copy" }` plus the optional `X-Dadi-Actor` header → the item's `lastUsed`.
+#[post("/v1/items/<id>/used", data = "<data>")]
+async fn item_used(id: &str, data: Data<'_>, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
+    let id = schemas::item_id(id)?;
+    let how = schemas::used(&read_body(data).await?)?;
+    let session = unlock::open(&conn).await?;
+    let (row, _) = opened_cipher(&id, &session, &conn).await?;
+    Ok(Json(caller.record(&row.uuid, &how, &conn).await?))
 }
 
 fn folder_json(folder: &Folder, name: &str) -> Value {
@@ -425,13 +471,18 @@ async fn save_secret(name: &str, data: Data<'_>, conn: DbConn, nt: Notify<'_>) -
 
 /// The hidden `Secret` field of the one Secure Note named `name` (case-insensitive).
 #[post("/v1/secrets/<name>/reveal")]
-async fn reveal_secret(name: &str, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn reveal_secret(name: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
     let name = schemas::secret_name(name)?;
     let session = unlock::open(&conn).await?;
     let ciphers = opened_ciphers(&session, &conn).await?;
     match secret_notes(&ciphers, &name).as_slice() {
         [] => Err(ChaaviError::not_found(format!("no secure note is named \"{name}\""))),
-        [one] => Ok(Json(cipher::note_secret_from_cipher(one)?)),
+        [one] => {
+            let value = cipher::note_secret_from_cipher(one)?;
+            let id = CipherId::from(one["id"].as_str().unwrap_or_default().to_owned());
+            caller.record(&id, "secret", &conn).await?;
+            Ok(Json(value))
+        }
         many => Err(ChaaviError::conflict(format!("{} secure notes are named \"{name}\"", many.len()))),
     }
 }

@@ -353,7 +353,17 @@ table! {
     }
 }
 
+table! {
+    dadi_item_usage (cipher_uuid) {
+        cipher_uuid -> Text,
+        used_at -> Timestamp,
+        used_by -> Nullable<Text>,
+        used_how -> Text,
+    }
+}
+
 joinable!(archives -> users (user_uuid));
+joinable!(dadi_item_usage -> ciphers (cipher_uuid));
 joinable!(archives -> ciphers (cipher_uuid));
 joinable!(attachments -> ciphers (cipher_uuid));
 joinable!(ciphers -> organizations (organization_uuid));
@@ -391,6 +401,7 @@ allow_tables_to_appear_in_same_query!(
     ciphers,
     ciphers_collections,
     collections,
+    dadi_item_usage,
     devices,
     folders,
     folders_ciphers,

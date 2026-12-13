@@ -182,6 +182,7 @@ test("items bw writes list and reveal through /v1 without leaking secrets", asyn
         { name: "User link", type: "linked", linkedTo: "username" },
       ],
       revisionDate: undefined,
+      lastUsed: null,
       type: "login",
       login: {
         username: "ankur",
@@ -436,6 +437,46 @@ test("GET /v1/events announces a change made through /v1 and one made by a Bitwa
   await bw(["create", "item", encodeJson({ type: 2, name: "Event from bw", secureNote: { type: 0 } })]);
   await waitFor(2);
   controller.abort();
+});
+
+test("lastUsed: recorded by consuming endpoints and POST /used, with no sync churn", async () => {
+  const item = await api("POST", "/v1/items", { type: "login", name: "Usage probe", login: { username: "u", password: "p" } });
+  assert.equal(item.body.lastUsed, null);
+  const id = item.body.id;
+  const as = (actor) => ({ "x-dadi-actor": actor });
+  const post = async (url, body, headers) => {
+    const res = await fetch(`${BASE}${url}`, {
+      method: "POST",
+      headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  assert.equal((await api("GET", `/v1/items/${id}`)).body.lastUsed, null, "reading never counts");
+  const before = (await oracleItem(id)).revisionDate;
+  assert.equal((await post(`/v1/items/${id}/login`, undefined, as("browser-helper:alice"))).status, 200);
+  let used = (await api("GET", `/v1/items/${id}`)).body.lastUsed;
+  assert.equal(used.by, "browser-helper:alice");
+  assert.equal(used.how, "login");
+  assert.match(used.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+
+  await post(`/v1/items/${id}/reveal`, { field: "password" });
+  used = (await api("GET", `/v1/items/${id}`)).body.lastUsed;
+  assert.deepEqual([used.by, used.how], [null, "reveal"]);
+
+  assert.equal((await post(`/v1/items/${id}/used`, { how: "autofill" }, as("khisso"))).status, 200);
+  used = (await listed(id)).lastUsed;
+  assert.deepEqual([used.by, used.how], ["khisso", "autofill"]);
+  assert.equal((await post(`/v1/items/${id}/used`, { how: "nope" })).status, 422);
+  assert.equal((await post("/v1/items/00000000-0000-4000-8000-000000000000/used", { how: "copy" })).status, 404);
+
+  assert.equal((await oracleItem(id)).revisionDate, before, "a use does not change the cipher");
+
+  const sorted = (await api("GET", "/v1/items?sort=lastUsed")).body.items;
+  assert.equal(sorted[0].id, id);
+  assert.equal(sorted.at(-1).lastUsed, null);
+  assert.equal((await api("GET", "/v1/items?sort=name")).status, 422);
 });
 
 test("folders: create, rename, delete through /v1; bw sees each", async () => {
