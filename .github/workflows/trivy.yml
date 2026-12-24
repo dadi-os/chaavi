@@ -18,13 +18,13 @@ on:
       - main
 
   schedule:
-    - cron: '08 11 * * *'
+    - cron: '41 6 * * *'
 
 jobs:
   trivy-scan:
-    # Only run this in the upstream repo and not on forks
-    # When all forks run this at the same time, it is causing `Too Many Requests` issues
-    if: ${{ github.repository == 'dani-garcia/vaultwarden' }}
+    # Upstream and Chaavi only: when every fork runs this at the same time it causes `Too Many Requests` issues
+    # Chaavi runs at its own minute of the day (see the schedule) and the DB mirrors below absorb the rest
+    if: ${{ github.repository == 'dani-garcia/vaultwarden' || github.repository == 'dadi-os/chaavi' }}
     name: Trivy Scan
     permissions:
       security-events: write # To write the security report
