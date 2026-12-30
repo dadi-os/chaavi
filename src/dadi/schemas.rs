@@ -316,6 +316,29 @@ pub struct UpdateItem {
     pub texts: Vec<(ItemType, TextInput)>,
 }
 
+/// Where `POST /v1/passkeys` keeps the passkey: a login that has none yet, or a new login of this name.
+pub enum PasskeyTarget {
+    Item(String),
+    New(String),
+}
+
+/// A passkey an authenticator just made, as Chrome's `WebAuthn.credentialAdded` reports it.
+pub struct StorePasskey {
+    pub target: PasskeyTarget,
+    pub credential_id: Vec<u8>,
+    pub rp_id: String,
+    pub rp_name: Option<String>,
+    /// PKCS#8, ECDSA P-256.
+    pub private_key: Vec<u8>,
+    /// Empty for a passkey that is not discoverable.
+    pub user_handle: Vec<u8>,
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    /// The count the authenticator last signed; 0 for a passkey that keeps no count.
+    pub sign_count: u32,
+    pub resident: bool,
+}
+
 pub enum RevealRequest {
     Field(String),
     Custom(String),
@@ -740,6 +763,58 @@ pub fn update_item(value: &Value) -> ApiResult<UpdateItem> {
         }
     }
     Ok(out)
+}
+
+/// `POST /v1/passkeys`: exactly one of `item` and `name`; the binary fields are standard base64, as `/passkey` serves them.
+pub fn store_passkey(value: &Value) -> ApiResult<StorePasskey> {
+    let obj = object(value, "")?;
+    obj.allow(&[
+        "item",
+        "name",
+        "credentialId",
+        "rpId",
+        "rpName",
+        "privateKey",
+        "userHandle",
+        "userName",
+        "userDisplayName",
+        "signCount",
+        "resident",
+    ])?;
+    let bytes = |key: &str, min: usize, max: usize| -> ApiResult<Vec<u8>> {
+        let text = obj.string(key, 0, max * 2)?.unwrap_or_default();
+        let decoded =
+            data_encoding::BASE64.decode(text.as_bytes()).map_err(|_| bad(&at(&obj.path, key), "Invalid base64"))?;
+        if decoded.len() < min || decoded.len() > max {
+            return Err(bad(&at(&obj.path, key), format!("expected {min} to {max} bytes")));
+        }
+        Ok(decoded)
+    };
+    let target = match (obj.string("item", 0, usize::MAX)?, obj.string("name", 1, 200)?) {
+        (Some(item), None) => PasskeyTarget::Item(item_id(&item)?),
+        (None, Some(name)) => PasskeyTarget::New(name),
+        _ => return Err(bad("", "give either item (a login to keep the passkey on) or name (a new login)")),
+    };
+    let private_key = bytes("privateKey", 1, 4096)?;
+    let p256 = openssl::pkey::PKey::private_key_from_pkcs8(&private_key)
+        .ok()
+        .and_then(|key| key.ec_key().ok())
+        .is_some_and(|key| key.group().curve_name() == Some(openssl::nid::Nid::X9_62_PRIME256V1));
+    if !p256 {
+        return Err(bad("privateKey", "expected an ECDSA P-256 key in PKCS#8"));
+    }
+    Ok(StorePasskey {
+        target,
+        credential_id: bytes("credentialId", 1, 1023)?,
+        rp_id: obj.required_string("rpId", 1, 253)?,
+        rp_name: obj.string("rpName", 0, 1000)?.filter(|s| !s.is_empty()),
+        private_key,
+        user_handle: bytes("userHandle", 0, 64)?,
+        user_name: obj.string("userName", 0, 1000)?.filter(|s| !s.is_empty()),
+        user_display_name: obj.string("userDisplayName", 0, 1000)?.filter(|s| !s.is_empty()),
+        sign_count: obj.int("signCount", 0, u32::MAX)?.ok_or_else(|| bad("signCount", "Required"))?,
+        resident: obj.boolean("resident")?.ok_or_else(|| bad("resident", "Required"))?,
+    })
 }
 
 /// `POST /v1/items/:id/reveal`.

@@ -508,6 +508,74 @@ test("DELETE moves an item to the trash, where bw finds it", async () => {
   assert.ok(trash.some((i) => i.id === created.body.id));
 });
 
+test("a passkey kept through /v1/passkeys is one bw reads; it joins a login that has none, never replaces one, and counts its uses", async () => {
+  const b64url = (bytes) => bytes.toString("base64url");
+  const key = () => crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "der" });
+  const [firstKey, secondKey, firstId, secondId] = [key(), key(), crypto.randomBytes(32), crypto.randomBytes(16)];
+  const made = { credentialId: firstId.toString("base64"), rpId: "passkeys.example", rpName: "Example", privateKey: firstKey.toString("base64"), userHandle: Buffer.from("user-1").toString("base64"), userName: "ada", userDisplayName: "Ada L", signCount: 1, resident: true };
+
+  // A new login that holds only the passkey.
+  const fresh = await api("POST", "/v1/passkeys", { ...made, name: "passkeys.example" });
+  assert.equal(fresh.status, 201, fresh.text);
+  assert.equal(fresh.body.type, "login");
+  assert.equal(fresh.body.login.hasPassword, false);
+  assert.equal(fresh.body.login.username, "ada");
+  assert.deepEqual(fresh.body.login.passkeys.map((p) => [p.credentialId, p.rpId, p.userName]), [[made.credentialId, "passkeys.example", "ada"]]);
+  assert.ok(!fresh.text.includes(made.privateKey) && !fresh.text.includes(b64url(firstKey)), "the answer carries no key");
+  const oracle = await oracleItem(fresh.body.id);
+  assert.equal(oracle.login.fido2Credentials.length, 1);
+  const stored = oracle.login.fido2Credentials[0];
+  assert.deepEqual(
+    [stored.credentialId, stored.keyType, stored.keyAlgorithm, stored.keyCurve, stored.keyValue, stored.rpId, stored.userHandle, stored.userName, String(stored.counter), stored.rpName, stored.userDisplayName, String(stored.discoverable)],
+    [`b64.${b64url(firstId)}`, "public-key", "ECDSA", "P-256", b64url(firstKey), "passkeys.example", b64url(Buffer.from("user-1")), "ada", "1", "Example", "Ada L", "true"],
+  );
+  assert.ok(!Number.isNaN(Date.parse(stored.creationDate)));
+  assert.equal(oracle.login.uris[0].uri, "https://passkeys.example");
+
+  // Served back for an authenticator exactly as it came, and counted: each read advances the stored count by one.
+  const served = await api("POST", `/v1/items/${fresh.body.id}/passkey`);
+  assert.deepEqual(served.body, { credentialId: made.credentialId, rpId: "passkeys.example", privateKey: made.privateKey, userHandle: made.userHandle, signCount: 1, resident: true, counted: true });
+  assert.deepEqual((await api("POST", `/v1/items/${fresh.body.id}/passkey`)).body.signCount, 2);
+  assert.equal(String((await oracleItem(fresh.body.id)).login.fido2Credentials[0].counter), "3");
+
+  // A login that has no passkey takes one, and keeps everything it had.
+  const home = await api("POST", "/v1/items", { type: "login", name: "Passkey home", notes: "kept", login: { username: "ada@home", password: "keep-me-1", totp: TOTP, uris: [{ uri: "https://passkeys.example/login", match: "startsWith" }] } });
+  const before = await oracleItem(home.body.id);
+  const second = { ...made, credentialId: secondId.toString("base64"), privateKey: secondKey.toString("base64"), signCount: 0, item: home.body.id };
+  const joined = await api("POST", "/v1/passkeys", second);
+  assert.equal(joined.status, 201, joined.text);
+  assert.equal(joined.body.id, home.body.id);
+  const after = await oracleItem(home.body.id);
+  assert.deepEqual({ ...after.login, fido2Credentials: [] }, { ...before.login, fido2Credentials: [] }, "username, password, TOTP key and websites are untouched");
+  assert.deepEqual([after.name, after.notes, after.folderId, after.favorite], [before.name, before.notes, before.folderId, before.favorite]);
+  // A 16-byte id is stored as the UUID a Bitwarden client would have made.
+  const hex = secondId.toString("hex");
+  assert.equal(after.login.fido2Credentials[0].credentialId, `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`);
+  // A passkey that keeps no count is served as 0 and stays 0, like one a Bitwarden client made.
+  for (let use = 0; use < 2; use++) {
+    const zero = (await api("POST", `/v1/items/${home.body.id}/passkey`)).body;
+    assert.deepEqual([zero.signCount, zero.counted, zero.privateKey], [0, false, second.privateKey]);
+  }
+  assert.equal(String((await oracleItem(home.body.id)).login.fido2Credentials[0].counter), "0");
+
+  // A login that holds a passkey keeps it: nothing is replaced, nothing is added.
+  const replace = await api("POST", "/v1/passkeys", { ...made, item: home.body.id });
+  assert.equal(replace.status, 409);
+  assert.equal(replace.body.error.type, "conflict");
+  const kept = (await oracleItem(home.body.id)).login.fido2Credentials;
+  assert.deepEqual(kept.map((p) => p.keyValue), [b64url(secondKey)]);
+
+  // Refused without writing anything: a missing login, an item that is not a login, a key that is not P-256, and a body naming no place or two.
+  const count = (await api("GET", "/v1/items")).body.items.length;
+  assert.equal((await api("POST", "/v1/passkeys", { ...made, item: "00000000-0000-4000-8000-000000000000" })).status, 404);
+  const noteItem = await api("POST", "/v1/items", { type: "note", name: "Not a login" });
+  assert.equal((await api("POST", "/v1/passkeys", { ...made, item: noteItem.body.id })).status, 422);
+  assert.equal((await api("POST", "/v1/passkeys", { ...made, name: "x", privateKey: "AQID" })).status, 422);
+  assert.equal((await api("POST", "/v1/passkeys", made)).status, 422);
+  assert.equal((await api("POST", "/v1/passkeys", { ...made, name: "x", item: home.body.id })).status, 422);
+  assert.equal((await api("GET", "/v1/items")).body.items.length, count + 1, "only the note was added");
+});
+
 test("list order matches bw list items", async () => {
   await bw(["sync"], { raw: true });
   const oracle = await bw(["list", "items"]);

@@ -9,8 +9,8 @@ use super::{
     error::{ApiResult, ChaaviError},
     password,
     schemas::{
-        CreateItem, CustomFieldInput, ItemFilter, ItemType, LoginInput, RevealRequest, SshKeyInput, UpdateItem,
-        UriInput,
+        CreateItem, CustomFieldInput, ItemFilter, ItemType, LoginInput, RevealRequest, SshKeyInput, StorePasskey,
+        UpdateItem, UriInput,
     },
     ssh, totp,
 };
@@ -585,6 +585,85 @@ pub fn passkey_from_cipher(cipher: &Value) -> ApiResult<Value> {
 }
 
 /// A TOTP key to store, checked to produce codes; empty clears it.
+/// A passkey in the form Bitwarden clients store on a login. A 16-byte credential id is written as
+/// the UUID a Bitwarden client would have made; any other as `b64.` and its URL-safe base64, which
+/// those clients read too. `now` is the creation date (ISO, milliseconds).
+fn raw_passkey(passkey: &StorePasskey, now: &str) -> Value {
+    let credential_id = match uuid::Uuid::from_slice(&passkey.credential_id) {
+        Ok(id) => id.hyphenated().to_string(),
+        Err(_) => format!("b64.{}", BASE64URL_NOPAD.encode(&passkey.credential_id)),
+    };
+    json!({
+        "credentialId": credential_id,
+        "keyType": "public-key",
+        "keyAlgorithm": "ECDSA",
+        "keyCurve": "P-256",
+        "keyValue": BASE64URL_NOPAD.encode(&passkey.private_key),
+        "rpId": passkey.rp_id,
+        "rpName": passkey.rp_name,
+        "userHandle": if passkey.user_handle.is_empty() { Value::Null } else { json!(BASE64URL_NOPAD.encode(&passkey.user_handle)) },
+        "userName": passkey.user_name,
+        "userDisplayName": passkey.user_display_name,
+        "counter": passkey.sign_count.to_string(),
+        "discoverable": passkey.resident.to_string(),
+        "creationDate": now,
+    })
+}
+
+/// The cipher with `passkey` kept on its login. A login that holds a passkey keeps the one it
+/// has: 409, since `/passkey` serves one per login and nothing here replaces a key.
+pub fn add_passkey(cipher: &Value, passkey: &StorePasskey, now: &str) -> ApiResult<Value> {
+    require_type(cipher, ItemType::Login, "item is not a login")?;
+    if !fido2_list(cipher).is_empty() {
+        return Err(ChaaviError::conflict("the login already holds a passkey"));
+    }
+    let mut next = cipher.clone();
+    type_data_mut(&mut next, ItemType::Login)?.insert("fido2Credentials".into(), json!([raw_passkey(passkey, now)]));
+    passkey_from_cipher(&next)?;
+    Ok(next)
+}
+
+/// A plaintext cipher for a new login that holds `passkey` and no password, for the passkey's
+/// site and account.
+pub fn cipher_for_passkey(name: &str, passkey: &StorePasskey, now: &str) -> ApiResult<Value> {
+    let cipher = json!({
+        "type": ItemType::Login.code(),
+        "name": name,
+        "folderId": null,
+        "favorite": false,
+        "notes": null,
+        "reprompt": 0,
+        "key": null,
+        "fields": [],
+        "passwordHistory": [],
+        "login": {
+            "username": passkey.user_name,
+            "password": null,
+            "totp": null,
+            "uris": [{ "uri": format!("https://{}", passkey.rp_id), "match": null }],
+            "fido2Credentials": [raw_passkey(passkey, now)],
+        },
+    });
+    passkey_from_cipher(&cipher)?;
+    Ok(cipher)
+}
+
+/// The cipher after one more use of its passkey, when the passkey keeps a count (its counter is
+/// above 0): the counter one higher, as a Bitwarden client leaves it after signing. None for a
+/// passkey that keeps no count, which every client signs as 0.
+pub fn count_passkey_use(cipher: &Value) -> ApiResult<Option<Value>> {
+    let Some(raw) = fido2_list(cipher).into_iter().next() else {
+        return Err(ChaaviError::invalid("item has no passkey"));
+    };
+    let count = parse_counter(&raw["counter"])?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut next = cipher.clone();
+    next["login"]["fido2Credentials"][0]["counter"] = json!((count + 1).to_string());
+    Ok(Some(next))
+}
+
 fn checked_totp(seed: Option<&str>) -> ApiResult<Value> {
     let value = empty_to_null(seed);
     if let Some(seed) = value.as_str() {
@@ -785,13 +864,14 @@ fn decode_bitwarden_bytes(value: &Value, label: &str) -> ApiResult<Vec<u8>> {
     base64url(&raw).ok_or_else(|| ChaaviError::invalid(format!("{label} is not valid base64")))
 }
 
-/// Bitwarden's credentialId: UUID hex bytes, or FIDO2 base64url.
+/// Bitwarden's credentialId: UUID hex bytes, or FIDO2 base64url (which its clients mark `b64.`).
 fn decode_credential_id(value: &Value) -> ApiResult<Vec<u8>> {
     let raw = required_string(value, "passkey is missing credentialId")?;
     if super::schemas::is_uuid(&raw) {
         return Ok(HEXLOWER_PERMISSIVE.decode(raw.replace('-', "").as_bytes()).expect("a UUID is hex"));
     }
-    decode_bitwarden_bytes(value, "passkey credentialId")
+    base64url(raw.strip_prefix("b64.").unwrap_or(&raw))
+        .ok_or_else(|| ChaaviError::invalid("passkey credentialId is not valid base64"))
 }
 
 fn decode_optional_bytes(value: &Value) -> ApiResult<Vec<u8>> {
@@ -983,5 +1063,119 @@ mod tests {
         assert_eq!(listed["credentialId"], passkey["credentialId"]);
         assert_eq!(listed["rpId"], "github.com");
         assert!(listed.get("keyValue").is_none() && listed.get("privateKey").is_none());
+    }
+
+    /// A throwaway P-256 key (PKCS#8, standard base64) made for these tests; it guards nothing.
+    const TEST_KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBO1QEnV8nanYnku9AMdJ2cBqmYwXOp58vz7ks4AIggihRANCAAS9zjyieGbtEGZvFPfpyypXLngX2xNrNBEK6rEmNGQRQkNR+VfpalvFl9STN/8zKDnBw4KIP34Vc+vlD4NDhoPe";
+
+    /// A throwaway RSA key, which is not a passkey's kind of key.
+    const TEST_RSA_KEY: &str = "MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBANSxyWARp0szG+YBqtLgvmb5VDVE5IyC+sQhwMf+sbIXM4euJ/d74epYui3rXHfkHIG0tSVyl7k9/0fSe050ggdD7U0yP9IXg6V1KSo8oQmsFSgR7GXLOwA+rQcW2qVLrt/Ws3mai/JCEqoUvgmL0p6i6dVWEGX6tc+HQ2zaAxd7AgMBAAECgYEAvFJKNgiLcpbnLcjuIlch3vUF7UB5iDv0orIsCihl14SZeJnoA0Wp6x/ygPPy5KiR4PpKpcSHuFm/bS1dRkL8WKtBcmzUWYWlDU7SUp8bBcVhPiL/Wdho2YmTnbvSjDAImjzTvvncWa2oizbzQ7JJPW3TX1HlAOdM6uQLs96Aa5kCQQDpxQnEIHqUcMli9Rg1BjiWLtNmoONjEfM0IZQoCQv8pbhIr+fOklDOF2/gY52YL06wJRj6X37d0LFVRlh2R5knAkEA6Ouv7UYvh0ep+fMEcs/EWNorcdxcWQ0upd9gY27Z0aw2EUWnYXhKEddbJ1K/L4Fp64DUY0KY0iAoz2ESdNJ7jQJBAI2CcT8ASjPBcqcsptKySV7gSag+jGdUXlyYVw9FKrRtvPiDQ1eQysl29opmwud0+7U1P8GQPUQZKL/uLW6sONECQQCDYq9SQIz+2kXfYF3aBajUFfz7tTnCYdU2a9KLRDRKOcIl7AyGxrvBZKFehSajPXTqCznC5AYgQVPD5xXqH/DhAkA0/Kg1ww2CE5gsM+/7e/aKCbYr8ZKJgw8n2/O4thUjvUQOnw39C+mf2tkelwLKRWbatceWcRKSGRp8AmHjX03N";
+
+    fn made(target: &Value) -> StorePasskey {
+        let mut body = json!({
+            "credentialId": BASE64.encode(&[7u8; 32]),
+            "rpId": "example.test",
+            "rpName": "Example",
+            "privateKey": TEST_KEY,
+            "userHandle": BASE64.encode(b"user-1"),
+            "userName": "ada@example.test",
+            "signCount": 1,
+            "resident": true,
+        });
+        body.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+        schemas::store_passkey(&body).unwrap()
+    }
+
+    #[test]
+    fn a_made_passkey_is_kept_as_bitwarden_stores_it_and_served_back_unchanged() {
+        let input = made(&json!({ "name": "example.test" }));
+        let cipher = cipher_for_passkey("example.test", &input, "2026-12-31T00:00:00.000Z").unwrap();
+        let raw = &cipher["login"]["fido2Credentials"][0];
+        assert_eq!(raw["credentialId"], format!("b64.{}", BASE64URL_NOPAD.encode(&[7u8; 32])));
+        assert_eq!(raw["keyType"], "public-key");
+        assert_eq!(raw["keyAlgorithm"], "ECDSA");
+        assert_eq!(raw["keyCurve"], "P-256");
+        assert_eq!(raw["keyValue"], BASE64URL_NOPAD.encode(&BASE64.decode(TEST_KEY.as_bytes()).unwrap()));
+        assert_eq!(raw["counter"], "1");
+        assert_eq!(raw["discoverable"], "true");
+        assert_eq!(raw["userDisplayName"], Value::Null);
+        assert_eq!(cipher["login"]["password"], Value::Null);
+        assert_eq!(cipher["login"]["username"], "ada@example.test");
+        assert_eq!(cipher["login"]["uris"][0]["uri"], "https://example.test");
+        let served = passkey_from_cipher(&cipher).unwrap();
+        assert_eq!(served["credentialId"], BASE64.encode(&[7u8; 32]));
+        assert_eq!(served["privateKey"], TEST_KEY);
+        assert_eq!(served["userHandle"], BASE64.encode(b"user-1"));
+        assert_eq!(served["signCount"], 1);
+        assert_eq!(served["rpId"], "example.test");
+        // The write gives the cipher its id; the item is then listed as any login is.
+        let mut stored = login();
+        stored["login"] = cipher["login"].clone();
+        let item = item_from_cipher(&stored).unwrap();
+        assert_eq!(item["login"]["hasPassword"], false);
+        assert_eq!(item["login"]["passkeys"][0]["credentialId"], served["credentialId"]);
+    }
+
+    #[test]
+    fn a_passkey_joins_a_login_that_has_none_and_never_replaces_one() {
+        let input = made(&json!({ "item": "6f1d2b6e-3f3a-4c8a-9b1e-0a1b2c3d4e5f" }));
+        let before = login();
+        let after = add_passkey(&before, &input, "2026-12-31T00:00:00.000Z").unwrap();
+        let mut expected = before.clone();
+        expected["login"]["fido2Credentials"] = after["login"]["fido2Credentials"].clone();
+        assert_eq!(after, expected, "nothing but the passkey changed");
+        assert_eq!(after["login"]["fido2Credentials"].as_array().unwrap().len(), 1);
+        let again = add_passkey(&after, &input, "2026-12-31T00:00:00.000Z").unwrap_err();
+        assert_eq!((again.status, again.kind), (409, "conflict"));
+        let mut note = before;
+        note["type"] = json!(ItemType::Note.code());
+        assert_eq!(add_passkey(&note, &input, "2026-12-31T00:00:00.000Z").unwrap_err().status, 422);
+    }
+
+    #[test]
+    fn a_sixteen_byte_credential_id_is_the_uuid_a_bitwarden_client_writes() {
+        let mut input = made(&json!({ "name": "n" }));
+        input.credential_id = HEXLOWER_PERMISSIVE.decode(b"6f1d2b6e3f3a4c8a9b1e0a1b2c3d4e5f").unwrap();
+        let cipher = cipher_for_passkey("n", &input, "2026-12-31T00:00:00.000Z").unwrap();
+        assert_eq!(cipher["login"]["fido2Credentials"][0]["credentialId"], "6f1d2b6e-3f3a-4c8a-9b1e-0a1b2c3d4e5f");
+        assert_eq!(passkey_from_cipher(&cipher).unwrap()["credentialId"], BASE64.encode(&input.credential_id));
+    }
+
+    #[test]
+    fn a_counting_passkey_counts_each_use_and_a_bitwarden_made_one_stays_at_zero() {
+        let cipher = cipher_for_passkey("n", &made(&json!({ "name": "n" })), "2026-12-31T00:00:00.000Z").unwrap();
+        let used = count_passkey_use(&cipher).unwrap().unwrap();
+        assert_eq!(used["login"]["fido2Credentials"][0]["counter"], "2");
+        assert_eq!(passkey_from_cipher(&used).unwrap()["signCount"], 2);
+        let mut expected = cipher.clone();
+        expected["login"]["fido2Credentials"][0]["counter"] = json!("2");
+        assert_eq!(used, expected, "nothing but the counter changed");
+        let mut zero = cipher;
+        zero["login"]["fido2Credentials"][0]["counter"] = json!("0");
+        assert!(count_passkey_use(&zero).unwrap().is_none());
+        assert_eq!(count_passkey_use(&login()).unwrap_err().status, 422);
+    }
+
+    #[test]
+    fn a_passkey_body_must_name_one_place_and_hold_a_p256_key() {
+        let body = |change: Value| {
+            let mut body = json!({ "name": "n", "credentialId": "AQID", "rpId": "example.test", "privateKey": TEST_KEY, "userHandle": "", "signCount": 0, "resident": false });
+            for (key, value) in change.as_object().unwrap() {
+                if value.is_null() {
+                    body.as_object_mut().unwrap().remove(key);
+                } else {
+                    body[key] = value.clone();
+                }
+            }
+            schemas::store_passkey(&body).map(|_| ()).map_err(|e| e.status)
+        };
+        assert_eq!(body(json!({})), Ok(()));
+        assert_eq!(body(json!({ "item": "6f1d2b6e-3f3a-4c8a-9b1e-0a1b2c3d4e5f" })), Err(422), "both item and name");
+        assert_eq!(body(json!({ "name": null })), Err(422), "neither");
+        assert_eq!(body(json!({ "privateKey": "AQID" })), Err(422));
+        assert_eq!(body(json!({ "privateKey": TEST_RSA_KEY })), Err(422), "an RSA key");
+        assert_eq!(body(json!({ "credentialId": "" })), Err(422));
+        assert_eq!(body(json!({ "signCount": null })), Err(422));
+        assert_eq!(body(json!({ "password": "x" })), Err(422), "unknown key");
     }
 }

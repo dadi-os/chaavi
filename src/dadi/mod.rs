@@ -69,6 +69,7 @@ pub fn routes() -> Vec<Route> {
         item_login,
         item_card,
         item_passkey,
+        store_passkey,
         item_used,
         list_folders,
         create_folder,
@@ -351,13 +352,44 @@ async fn item_card(id: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Val
     Ok(Json(value))
 }
 
+/// The passkey, for an authenticator about to sign with it. `signCount` is the count before this
+/// use. A passkey that keeps a count has it advanced here by one (`counted`), which is the count
+/// the authenticator signs next, so every client of the passkey signs a higher count than the last.
 #[post("/v1/items/<id>/passkey")]
-async fn item_passkey(id: &str, caller: Caller, conn: DbConn) -> ApiResult<Json<Value>> {
+async fn item_passkey(id: &str, caller: Caller, conn: DbConn, nt: Notify<'_>) -> ApiResult<Json<Value>> {
+    let _write = WRITES.lock().await;
     let session = unlock::open(&conn).await?;
     let (row, opened) = opened_cipher(id, &session, &conn).await?;
-    let value = cipher::passkey_from_cipher(&opened)?;
-    caller.record(&row.uuid, "passkey", &conn).await?;
+    let mut value = cipher::passkey_from_cipher(&opened)?;
+    let uuid = row.uuid.clone();
+    let counted = cipher::count_passkey_use(&opened)?;
+    value["counted"] = json!(counted.is_some());
+    if let Some(next) = counted {
+        write_cipher(&next, Some(row), &session, &conn, &nt).await?;
+    }
+    caller.record(&uuid, "passkey", &conn).await?;
     Ok(Json(value))
+}
+
+/// Keeps a passkey an authenticator just made: on the login `item`, which must hold none (409
+/// `conflict` otherwise, and nothing changes), or on a new login called `name`. Answers the item.
+#[post("/v1/passkeys", data = "<data>")]
+async fn store_passkey(data: Data<'_>, conn: DbConn, nt: Notify<'_>) -> ApiResult<Created> {
+    let input = schemas::store_passkey(&read_body(data).await?)?;
+    let _write = WRITES.lock().await;
+    let session = unlock::open(&conn).await?;
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let item = match &input.target {
+        schemas::PasskeyTarget::Item(id) => {
+            let (existing, opened) = opened_cipher(id, &session, &conn).await?;
+            let next = cipher::add_passkey(&opened, &input, &now)?;
+            write_cipher(&next, Some(existing), &session, &conn, &nt).await?
+        }
+        schemas::PasskeyTarget::New(name) => {
+            write_cipher(&cipher::cipher_for_passkey(name, &input, &now)?, None, &session, &conn, &nt).await?
+        }
+    };
+    Ok(Custom(Status::Created, Json(item)))
 }
 
 /// A use the client performed itself (Khisso AutoFill, a copy) without a reveal endpoint:
